@@ -24,9 +24,12 @@ Commands:
     Poll the store and log each change in it, with time stamps, until the
     process is killed.
 
-  stress GHC GHC_PKG STORE_DIR WORK_DIR ROUNDS SPEC...
+  stress GHC GHC_PKG STORE_DIR WORK_DIR ROUNDS CPU_HOGS SPEC...
     Install haskell-debugger-view into the store from parallel cabal
-    processes, as the golden tests T130, T130b and T130c do. Each SPEC starts
+    processes, as the golden tests T130, T130b and T130c do. CPU_HOGS is a
+    number of busy processes (N, or Nx for N times the number of CPUs). They
+    load the CPU from the first new .conf file to the end of each round, as
+    the parallel tests do in the real test run. Each SPEC starts
     one cabal process in each round. A SPEC is VERSION or VERSION+TAG. A TAG
     adds the GHC option -DHDB_STRESS_<TAG> to haskell-debugger-view. This
     gives the unit a different id, so several processes can install the same
@@ -455,37 +458,72 @@ def remove_hdv(ghc_pkg: str, db: str) -> list[str]:
 
 
 def poll_cache_writes(
-    store: str, subdir_glob: str, before: dict[str, int | None], procs: list
+    store: str,
+    subdir_glob: str,
+    before: dict[str, int | None],
+    procs: list,
+    cpu_hogs: int,
 ) -> tuple[int, list[tuple[int, list[tuple[str, int]]]]]:
     """Look at each new package.cache while the processes run.
+
+    When the first new .conf file appears, start cpu_hogs busy processes.
+    They load the CPU while the units register, as the parallel tests do in
+    the real test run. They stop when all processes have finished.
 
     Returns the number of package.cache writes that we saw, and the stale
     writes as (package.cache mtime, [(unit id, .conf mtime)]). See
     cache_state() for what a stale write is.
     """
     last = dict(before)
+    confs_before = {db: len(conf_files(db)) for db in package_dbs(store, subdir_glob)}
     writes = 0
     stale_writes = []
-    while True:
-        running = any(proc.poll() is None for proc in procs)
-        for db in package_dbs(store, subdir_glob):
-            ns = mtime_ns(os.path.join(db, "package.cache"))
-            if ns is None or ns == last.get(db):
-                continue
-            state = cache_state(db)
-            if state is None:
-                continue
-            last[db] = state[0]
-            writes += 1
-            if state[3]:
-                stale_writes.append((state[0], state[3]))
-        if not running:
-            return writes, stale_writes
-        time.sleep(0.01)
+    hogs: list = []
+    try:
+        while True:
+            running = any(proc.poll() is None for proc in procs)
+            for db in package_dbs(store, subdir_glob):
+                if cpu_hogs and not hogs:
+                    if len(conf_files(db)) > confs_before.get(db, 0):
+                        hogs = [
+                            subprocess.Popen([sys.executable, "-c", "while True: pass"])
+                            for _ in range(cpu_hogs)
+                        ]
+                ns = mtime_ns(os.path.join(db, "package.cache"))
+                if ns is None or ns == last.get(db):
+                    continue
+                state = cache_state(db)
+                if state is None:
+                    continue
+                last[db] = state[0]
+                writes += 1
+                if state[3]:
+                    stale_writes.append((state[0], state[3]))
+            if not running:
+                return writes, stale_writes
+            time.sleep(0.01)
+    finally:
+        for hog in hogs:
+            hog.kill()
+        for hog in hogs:
+            hog.wait()
+
+
+def parse_cpu_hogs(value: str) -> int:
+    """N busy processes, or Nx: N times the number of CPUs."""
+    if value.endswith("x"):
+        return int(value[:-1]) * (os.cpu_count() or 1)
+    return int(value)
 
 
 def cmd_stress(
-    ghc: str, ghc_pkg: str, store: str, work: str, rounds: int, specs: list[str]
+    ghc: str,
+    ghc_pkg: str,
+    store: str,
+    work: str,
+    rounds: int,
+    cpu_hogs: int,
+    specs: list[str],
 ) -> int:
     parsed = [parse_spec(s) for s in specs]
     # Both print "... version X". (ghc-pkg has no --numeric-version.)
@@ -505,6 +543,10 @@ def cmd_stress(
     print("%s stress: GHC %s, store %s (times are UTC)" % (now(), ghc_version, store))
     print(version_line("cabal"))
     print("Each round starts %d cabal processes: %s" % (len(specs), " ".join(specs)))
+    print(
+        "CPU load: %d busy processes (%d CPUs), from the first new .conf file"
+        " to the end of the round" % (cpu_hogs, os.cpu_count() or 0)
+    )
 
     projects = []
     for i, (version, tag) in enumerate(parsed, start=1):
@@ -535,7 +577,7 @@ def cmd_stress(
             cmd = ["cabal", "--store-dir=" + store, "build", "all", "-w", ghc]
             procs.append((subprocess.Popen(cmd, cwd=p, stdout=log, stderr=subprocess.STDOUT), log, log_path))
         writes, stale_writes = poll_cache_writes(
-            store, subdir_glob, before, [proc for proc, _, _ in procs]
+            store, subdir_glob, before, [proc for proc, _, _ in procs], cpu_hogs
         )
         results = []
         for proc, log, log_path in procs:
@@ -608,7 +650,8 @@ def cmd_stress(
         shutil.rmtree(os.path.join(p, "dist-newstyle"), ignore_errors=True)
     result = (
         "%d of %d rounds lost a registration, %d of %d rounds had a stale"
-        " package.cache write (GHC %s, %d parallel cabal processes: %s)"
+        " package.cache write (GHC %s, %d parallel cabal processes: %s,"
+        " %d busy processes on %d CPUs)"
         % (
             lost_rounds,
             rounds,
@@ -617,6 +660,8 @@ def cmd_stress(
             ghc_version,
             len(specs),
             " ".join(specs),
+            cpu_hogs,
+            os.cpu_count() or 0,
         )
     )
     print("result: " + result)
@@ -634,8 +679,10 @@ def main(argv: list[str]) -> int:
         return cmd_check(argv[2], argv[3], argv[4])
     if len(argv) >= 2 and argv[1] == "watch" and len(argv) == 4:
         return cmd_watch(argv[2], argv[3])
-    if len(argv) >= 8 and argv[1] == "stress":
-        return cmd_stress(argv[2], argv[3], argv[4], argv[5], int(argv[6]), argv[7:])
+    if len(argv) >= 9 and argv[1] == "stress":
+        return cmd_stress(
+            argv[2], argv[3], argv[4], argv[5], int(argv[6]), parse_cpu_hogs(argv[7]), argv[8:]
+        )
     print(__doc__)
     return 2
 

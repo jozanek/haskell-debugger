@@ -170,7 +170,10 @@ jobs:
       # golden tests T130, T130b and T130c install. The +a and +b SPECs build
       # the same version as 0.2.1.0 with other unit ids, so they register at
       # almost the same time.
+      # STRESS_CPU_HOGS busy processes (4x: 4 per CPU) load the CPU while the
+      # units register, as the parallel golden tests do in the real test run.
       STRESS_ROUNDS: 20
+      STRESS_CPU_HOGS: 4x
       STRESS_SPECS: 0.1.0.0 0.2.0.0 0.2.1.0 0.2.1.0+a 0.2.1.0+b
     timeout-minutes: 60
     name: Build and Run Tests on checkout (${{ matrix.runner }}, GHC ${{ matrix.version }})
@@ -180,7 +183,9 @@ jobs:
     strategy:
       matrix:
         version: ["9.14.1", "10.1.20261018"]
-        runner: [ubuntu-latest, macOS-latest] # windows-latest is broken, see #246
+        # TEMP: macos-15-intel for the store race diagnostics, because
+        # macOS-latest (arm64) often gets no runner.
+        runner: [ubuntu-latest, macOS-latest, macos-15-intel] # windows-latest is broken, see #246
         # the || '[{"runner":"ubuntu-latest"}]' part is there to avoid an empty include, should be noop.
         include: ${{ fromJSON(inputs.is-release && inputs.release-extra-runners || '[{"runner":"ubuntu-latest"}]') }}
     steps:
@@ -290,7 +295,7 @@ jobs:
           python3 -u .github/scripts/store-db-race.py stress ghc ghc-pkg \
             "${{ steps.setup.outputs.cabal-store }}" \
             "$RUNNER_TEMP/store-db-race/stress" \
-            "$STRESS_ROUNDS" $STRESS_SPECS
+            "$STRESS_ROUNDS" "$STRESS_CPU_HOGS" $STRESS_SPECS
 
       - name: "Store race: upload the diagnostics"
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
