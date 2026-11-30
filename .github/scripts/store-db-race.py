@@ -31,7 +31,9 @@ Commands:
     adds the GHC option -DHDB_STRESS_<TAG> to haskell-debugger-view. This
     gives the unit a different id, so several processes can install the same
     version, with the same build time. Before each round, the command removes
-    haskell-debugger-view from the store. After each round, it runs the check.
+    haskell-debugger-view from the store. While the builds run, it reads each
+    new package.cache and counts the stale writes (a near miss, see
+    cache_state). After each round, it runs the check.
     Exit code 1 if a round lost a registration.
 
 Only the Python standard library is used (Python 3.8 or newer).
@@ -285,28 +287,62 @@ def snapshot(store: str) -> dict[tuple[str, str], tuple[int, int] | None]:
     return snap
 
 
-def describe_cache(db: str) -> str:
-    """Which .conf units are not in package.cache.
+def cache_state(db: str) -> tuple[int, int, list[str], list[tuple[str, int]]] | None:
+    """Compare package.cache with the .conf files.
 
-    This reads package.cache directly and looks for the bytes of each unit id.
-    A unit id can also be in the file as a dependency of another unit, so a
-    unit can show as present when it is not. It never shows as missing when
-    it is present.
+    Returns (cache mtime, number of .conf files, new, stale), or None if
+    package.cache cannot be read.
+      new:   units that are not in package.cache, with a .conf file that is
+             newer than package.cache. This is normal: the recache for the
+             unit has not finished yet.
+      stale: units that are not in package.cache, with a .conf file that is
+             older than package.cache, as (unit id, .conf mtime). This is a
+             STALE WRITE: a recache wrote package.cache from a list of .conf
+             files that it made before this .conf file existed. If no other
+             recache comes after it, the unit is lost.
+
+    This function reads package.cache directly and looks for the bytes of
+    each unit id. A unit id can also be in the file as a dependency of
+    another unit, so a unit can show as present when it is not. It never
+    shows as missing when it is present.
     """
     try:
         with open(os.path.join(db, "package.cache"), "rb") as f:
+            # fstat: the mtime of the file that we read, even if a recache
+            # replaces package.cache in the meantime.
+            cache_ns = os.fstat(f.fileno()).st_mtime_ns
             data = f.read()
         confs = conf_files(db)
     except OSError:
+        return None
+    new, stale = [], []
+    for uid, path in sorted(confs.items()):
+        if uid.encode() in data:
+            continue
+        ns = mtime_ns(path)
+        if ns is not None and ns < cache_ns:
+            stale.append((uid, ns))
+        else:
+            new.append(uid)
+    return cache_ns, len(confs), new, stale
+
+
+def describe_cache(db: str) -> str:
+    state = cache_state(db)
+    if state is None:
         return "package.cache: cannot read"
-    lacks = sorted(uid for uid in confs if uid.encode() not in data)
-    if lacks:
-        return "package.cache LACKS %d of %d .conf units: %s" % (
-            len(lacks),
-            len(confs),
-            " ".join(lacks),
+    _, total, new, stale = state
+    if not new and not stale:
+        return "package.cache has all %d .conf units" % total
+    parts = []
+    if new:
+        parts.append("LACKS %d new unit(s): %s" % (len(new), " ".join(new)))
+    if stale:
+        parts.append(
+            "STALE WRITE, LACKS %d unit(s) with an older .conf: %s"
+            % (len(stale), " ".join("%s (.conf %s)" % (u, fmt_ns(ns)) for u, ns in stale))
         )
-    return "package.cache has all %d .conf units" % len(confs)
+    return "package.cache (of %d .conf units): %s" % (total, "; ".join(parts))
 
 
 def cmd_watch(store: str, log_file: str, interval: float = 0.05) -> int:
@@ -418,6 +454,36 @@ def remove_hdv(ghc_pkg: str, db: str) -> list[str]:
     return units
 
 
+def poll_cache_writes(
+    store: str, subdir_glob: str, before: dict[str, int | None], procs: list
+) -> tuple[int, list[tuple[int, list[tuple[str, int]]]]]:
+    """Look at each new package.cache while the processes run.
+
+    Returns the number of package.cache writes that we saw, and the stale
+    writes as (package.cache mtime, [(unit id, .conf mtime)]). See
+    cache_state() for what a stale write is.
+    """
+    last = dict(before)
+    writes = 0
+    stale_writes = []
+    while True:
+        running = any(proc.poll() is None for proc in procs)
+        for db in package_dbs(store, subdir_glob):
+            ns = mtime_ns(os.path.join(db, "package.cache"))
+            if ns is None or ns == last.get(db):
+                continue
+            state = cache_state(db)
+            if state is None:
+                continue
+            last[db] = state[0]
+            writes += 1
+            if state[3]:
+                stale_writes.append((state[0], state[3]))
+        if not running:
+            return writes, stale_writes
+        time.sleep(0.01)
+
+
 def cmd_stress(
     ghc: str, ghc_pkg: str, store: str, work: str, rounds: int, specs: list[str]
 ) -> int:
@@ -449,6 +515,7 @@ def cmd_stress(
     os.makedirs(logs, exist_ok=True)
 
     lost_rounds = 0
+    near_miss_rounds = 0
     for r in range(1, rounds + 1):
         removed = []
         for db in package_dbs(store, subdir_glob):
@@ -456,6 +523,10 @@ def cmd_stress(
         for p in projects:
             shutil.rmtree(os.path.join(p, "dist-newstyle"), ignore_errors=True)
 
+        before = {
+            db: mtime_ns(os.path.join(db, "package.cache"))
+            for db in package_dbs(store, subdir_glob)
+        }
         start = time.monotonic()
         procs = []
         for i, p in enumerate(projects, start=1):
@@ -463,6 +534,9 @@ def cmd_stress(
             log = open(log_path, "w")
             cmd = ["cabal", "--store-dir=" + store, "build", "all", "-w", ghc]
             procs.append((subprocess.Popen(cmd, cwd=p, stdout=log, stderr=subprocess.STDOUT), log, log_path))
+        writes, stale_writes = poll_cache_writes(
+            store, subdir_glob, before, [proc for proc, _, _ in procs]
+        )
         results = []
         for proc, log, log_path in procs:
             code = proc.wait()
@@ -478,11 +552,35 @@ def cmd_stress(
         seconds = time.monotonic() - start
 
         dbs = package_dbs(store, subdir_glob)
-        installed = sum(len(hdv_units(db)) for db in dbs)
+        conf_ns = [
+            mtime_ns(os.path.join(db, uid + ".conf")) for db in dbs for uid in hdv_units(db)
+        ]
+        conf_ns = [ns for ns in conf_ns if ns is not None]
+        installed = len(conf_ns)
+        spread = (max(conf_ns) - min(conf_ns)) / 1e6 if conf_ns else 0.0
         print(
-            "%s round %d: %.1f s, builds: %s, %s units installed (removed %d before)"
-            % (now(), r, seconds, ", ".join(results), installed, len(removed))
+            "%s round %d: %.1f s, builds: %s, %d units installed (removed %d before),"
+            " .conf files written within %.0f ms, package.cache writes: %d, stale: %d"
+            % (
+                now(),
+                r,
+                seconds,
+                ", ".join(results),
+                installed,
+                len(removed),
+                spread,
+                writes,
+                len(stale_writes),
+            )
         )
+        for cache_ns, stale in stale_writes:
+            for uid, ns in stale:
+                print(
+                    "  STALE WRITE: package.cache of %s lacks %s, whose .conf is"
+                    " %.0f ms older" % (fmt_ns(cache_ns), uid, (cache_ns - ns) / 1e6)
+                )
+        if stale_writes:
+            near_miss_rounds += 1
         if installed < len(set(specs)):
             print(
                 "  WARNING: fewer units than SPECs. Two SPECs gave the same unit"
@@ -508,12 +606,18 @@ def cmd_stress(
     # Keep the GitHub artifact small: the build products are not needed.
     for p in projects:
         shutil.rmtree(os.path.join(p, "dist-newstyle"), ignore_errors=True)
-    result ="%d of %d rounds lost a registration (GHC %s, %d parallel cabal processes: %s)" % (
-        lost_rounds,
-        rounds,
-        ghc_version,
-        len(specs),
-        " ".join(specs),
+    result = (
+        "%d of %d rounds lost a registration, %d of %d rounds had a stale"
+        " package.cache write (GHC %s, %d parallel cabal processes: %s)"
+        % (
+            lost_rounds,
+            rounds,
+            near_miss_rounds,
+            rounds,
+            ghc_version,
+            len(specs),
+            " ".join(specs),
+        )
     )
     print("result: " + result)
     gh_summary("- stress: " + result)
