@@ -164,7 +164,15 @@ jobs:
   build-n-more-test-haskell-debugger:
     env:
       ghcup_channel: ${{ fromJSON('{"9.14.1":"https://raw.githubusercontent.com/haskell/ghcup-metadata/master/ghcup-0.0.9.yaml","10.1.20261018":"https://gitlab.haskell.org/ghc/ghcup-metadata/-/raw/updates/ghcup-nightlies-0.0.7.yaml"}')[matrix.version] }}
-    timeout-minutes: 30
+      # Store race diagnostics (temporary, see .github/scripts/store-db-race.py).
+      # The stress step runs STRESS_ROUNDS rounds. Each round starts one cabal
+      # process per SPEC. The first three SPECs are the versions that the
+      # golden tests T130, T130b and T130c install. The +a and +b SPECs build
+      # the same version as 0.2.1.0 with other unit ids, so they register at
+      # almost the same time.
+      STRESS_ROUNDS: 20
+      STRESS_SPECS: 0.1.0.0 0.2.0.0 0.2.1.0 0.2.1.0+a 0.2.1.0+b
+    timeout-minutes: 60
     name: Build and Run Tests on checkout (${{ matrix.runner }}, GHC ${{ matrix.version }})
     runs-on: ${{ matrix.runner }}
     # Run all jobs in the matrix to the end (IF RELEASE, STOP ON FAILURE)
@@ -243,8 +251,51 @@ jobs:
         shell: bash
         run: |
           export PRINT_FULL_SERVER_OUTPUT=True
+          # Store race diagnostics: log each change in the cabal store while
+          # the tests run.
+          mkdir -p "$RUNNER_TEMP/store-db-race"
+          python3 .github/scripts/store-db-race.py watch \
+            "${{ steps.setup.outputs.cabal-store }}" \
+            "$RUNNER_TEMP/store-db-race/watch.log" &
+          watcher=$!
+          status=0
           if [ "$RUNNER_OS" == "Windows" ]; then
-            cabal run haskell-debugger-test
+            cabal run haskell-debugger-test || status=$?
           else
-            cabal run haskell-debugger-test --enable-executable-dynamic
+            cabal run haskell-debugger-test --enable-executable-dynamic || status=$?
           fi
+          kill "$watcher" || true
+          exit "$status"
+
+      # Store race diagnostics (temporary). See .github/scripts/store-db-race.py.
+      # The check must run before the stress step, because the stress step
+      # removes haskell-debugger-view from the store.
+      - name: "Store race: check the store package DB after the tests"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 -u .github/scripts/store-db-race.py check ghc-pkg \
+            "${{ steps.setup.outputs.cabal-store }}" \
+            "$RUNNER_TEMP/store-db-race/after-tests"
+
+      - name: "Store race: show the store changes during the tests"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: cat "$RUNNER_TEMP/store-db-race/watch.log" || echo "No watch log."
+
+      - name: "Store race: stress the store registration"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 -u .github/scripts/store-db-race.py stress ghc ghc-pkg \
+            "${{ steps.setup.outputs.cabal-store }}" \
+            "$RUNNER_TEMP/store-db-race/stress" \
+            "$STRESS_ROUNDS" $STRESS_SPECS
+
+      - name: "Store race: upload the diagnostics"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-db-race-${{ matrix.runner }}-ghc-${{ matrix.version }}
+          path: ${{ runner.temp }}/store-db-race
+          if-no-files-found: ignore
